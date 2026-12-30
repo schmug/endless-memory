@@ -20,7 +20,7 @@
 // What it does about it: one issue titled ALERT_TITLE, opened when the station is off
 // the air and closed when it is back. GitHub notifies the repo owner of both. While the
 // issue stays open, later off-air checks add nothing, so an outage is one notification,
-// not one every half hour.
+// not one every hour.
 //
 // A failed API call is UNKNOWN, never OFF AIR. A quota or key problem is not an outage,
 // and an alert that cries wolf gets muted. UNKNOWN exits non-zero, so the workflow run
@@ -28,6 +28,8 @@
 //
 // Node stdlib only (global fetch), in keeping with the rest of ops/.
 
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const ON_AIR = 'ON_AIR';
@@ -38,10 +40,20 @@ export const ALERT_TITLE = 'Station off the air';
 
 // A restart ends the broadcast for however long YouTube takes to bring the next one up,
 // and the stall watchdog alone can take ~2 minutes to fire. One not-live answer is
-// therefore not an outage; two answers this far apart is. Unmeasured: how long a
-// restart actually leaves the channel not-live on this host (plan item 1d). If that
-// turns out longer than this, raise it rather than alerting on every journal change.
+// therefore not an outage; two answers at least this far apart is. Unmeasured: how long
+// a restart actually leaves the channel not-live on this host (plan item 1d).
 export const RECHECK_MS = 5 * 60_000;
+
+// The second answer comes from the next scheduled run, not from sleeping on the runner:
+// a 5-minute sleep made every not-live run bill 6 minutes instead of 1, which through a
+// month off the air came to ~19,000 runner minutes (2026-12). Runs carry their last
+// answer forward in a small state file (the workflow keeps it in the Actions cache). A
+// state file older than this is ignored, so a schedule that stopped for a day does not
+// turn the next single not-live answer into an alert.
+export const STALE_MS = 3 * 60 * 60_000;
+
+// A first not-live answer: not an outage yet, and it touches no issue.
+export const PENDING = 'PENDING';
 
 const API = 'https://www.googleapis.com/youtube/v3';
 
@@ -97,20 +109,25 @@ export async function checkOnce({ apiKey, channelId, fetchImpl = fetch }) {
   }
 }
 
-// Check, and if the first answer is OFF_AIR, wait and ask again. Only two OFF_AIR answers
-// in a row are an outage; anything else is the second answer.
-export async function check({ recheckMs = RECHECK_MS, sleep = defaultSleep, ...opts }) {
-  const first = await checkOnce(opts);
-  if (first.state !== OFF_AIR) return first;
-  await sleep(recheckMs);
-  return checkOnce(opts);
+// Pure: one fresh answer plus the state the previous run left, to a verdict and the state
+// to leave for the next run. Only two OFF_AIR answers in a row, RECHECK_MS or more apart,
+// are an outage. UNKNOWN keeps the previous state, so a quota blip between two not-live
+// answers neither confirms nor resets anything.
+export function confirm(answer, prev, now = new Date()) {
+  const t = now.getTime();
+  const fresh = prev && Number.isFinite(Date.parse(prev.checkedAt))
+    && t - Date.parse(prev.checkedAt) <= STALE_MS ? prev : null;
+  if (answer.state === UNKNOWN) return { verdict: answer, state: fresh ?? prev ?? null };
+  if (answer.state === ON_AIR) return { verdict: answer, state: { offSince: null, checkedAt: now.toISOString() } };
+  const offSince = fresh?.offSince ?? now.toISOString();
+  const state = { offSince, checkedAt: now.toISOString() };
+  if (t - Date.parse(offSince) >= RECHECK_MS) return { verdict: { ...answer, offSince }, state };
+  return { verdict: { state: PENDING, reason: `${answer.reason}; first not-live answer, confirming on the next run` }, state };
 }
-
-const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // The issue side. `gh` is a minimal GitHub REST caller so the tests can stand one in.
 export async function reconcile(verdict, { gh, now = new Date() }) {
-  if (verdict.state === UNKNOWN) return { action: 'none' };
+  if (verdict.state === UNKNOWN || verdict.state === PENDING) return { action: 'none' };
   const open = (await gh('GET', '/issues?state=open&per_page=100'))
     .filter((i) => !i.pull_request && i.title === ALERT_TITLE);
   const stamp = now.toISOString();
@@ -119,8 +136,8 @@ export async function reconcile(verdict, { gh, now = new Date() }) {
     if (open.length) return { action: 'none', issue: open[0].number };
     const created = await gh('POST', '/issues', {
       title: ALERT_TITLE,
-      body: `The off-host check found no live broadcast on the channel at ${stamp}, `
-        + `twice, ${RECHECK_MS / 60_000} minutes apart.\n\n`
+      body: `The off-host check has found no live broadcast on the channel since `
+        + `${verdict.offSince ?? stamp}, confirmed at ${stamp}.\n\n`
         + 'Check the host: `systemctl is-active endless-memory-stream` and '
         + '`systemctl show -p NRestarts endless-memory-stream` (never `systemctl status`, which '
         + 'prints the stream key). If WSL itself is down, the Windows machine may have rebooted '
@@ -156,13 +173,26 @@ function githubCaller({ token, repository, fetchImpl = fetch }) {
   };
 }
 
+function readState(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+}
+
+function writeState(path, state) {
+  if (!state) return;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(state)}\n`);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { YOUTUBE_API_KEY, YOUTUBE_CHANNEL_ID, GITHUB_TOKEN, GITHUB_REPOSITORY } = process.env;
+  const statePath = process.env.ONAIR_STATE ?? '.onair/state.json';
   if (!YOUTUBE_API_KEY || !YOUTUBE_CHANNEL_ID) {
     console.error('onair: set YOUTUBE_API_KEY and YOUTUBE_CHANNEL_ID');
     process.exit(64);
   }
-  const verdict = await check({ apiKey: YOUTUBE_API_KEY, channelId: YOUTUBE_CHANNEL_ID });
+  const answer = await checkOnce({ apiKey: YOUTUBE_API_KEY, channelId: YOUTUBE_CHANNEL_ID });
+  const { verdict, state } = confirm(answer, readState(statePath));
+  writeState(statePath, state);
   // Never print the request URL: it carries the API key.
   console.log(`onair: ${verdict.state}${verdict.videoIds ? ` ${verdict.videoIds.join(' ')}` : ''}${verdict.reason ? ` (${verdict.reason})` : ''}`);
   if (GITHUB_TOKEN && GITHUB_REPOSITORY) {

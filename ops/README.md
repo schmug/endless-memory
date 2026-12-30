@@ -797,7 +797,8 @@ signal is `NRestarts` not climbing (the stall watchdog restarts a frozen clock w
 
 Every host-local signal goes quiet when the host does: a Windows reboot waiting for a
 login, WSL shut down, the machine off. So `.github/workflows/on-air.yml` asks YouTube
-instead, every 10 minutes from GitHub's runners, via `ops/onair.mjs`:
+instead, hourly from GitHub's runners, via `ops/onair.mjs` (every 10 minutes until
+2026-12-30, see below):
 
 - It reads the channel's uploads playlist through the YouTube Data API, then asks
   `videos.list` which of the newest uploads is live. It does not watch one video id,
@@ -805,8 +806,9 @@ instead, every 10 minutes from GitHub's runners, via `ops/onair.mjs`:
   `search.list` with `eventType=live` either. That was the first version, and on its first
   real run on 2026-10-10 it reported "no live broadcast" twice while the public stream was
   live and audible (#66).
-- If the first answer is not-live, it asks again 5 minutes later, so a restart's gap does
-  not alert. Two not-live answers open one issue titled **Station off the air**, and GitHub
+- A first not-live answer is only remembered (`.onair/state.json`, carried between runs in
+  the Actions cache), so a restart's gap does not alert. If the next run, at least 5
+  minutes later, is also not-live, that is an outage: it opens one issue titled **Station off the air**, and GitHub
   notifies the owner. Later off-air checks add nothing while it is open. The first live
   answer comments the new watch link and closes it.
 - An API error (bad key, spent quota, network) is **unknown**, not off air. It opens no
@@ -817,9 +819,16 @@ Setup, once, under the repo's Settings → Secrets and variables → Actions: a 
 **variable** `YOUTUBE_CHANNEL_ID` (the channel's `UC…` id). The job is skipped until the
 variable exists. Run it by hand from the Actions tab (`workflow_dispatch`) to see it work.
 
-Not yet observed: how long a restart leaves the channel not-live. If it is longer than the
-5-minute recheck, `RECHECK_MS` in `ops/onair.mjs` has to grow, or every journal change will
-open an issue. It also cannot see a broadcast that is live but silent or frozen. YouTube
+Why hourly, with no in-job wait (2026-12-30): the first version ran every 10 minutes and
+slept 5 minutes on the runner before rechecking a not-live answer. Billing rounds each job
+up to the minute, so every not-live run cost 6 minutes. Through December, when the station
+was off the air for most of the month, that came to ~19,000 runner minutes. Now every run
+costs one minute, about 720 a month, and an outage alerts one to two hours after it
+starts instead of ~15 minutes. For faster alerts, change the cron line: every 30 minutes
+doubles the minutes.
+
+Not yet observed: how long a restart leaves the channel not-live. With hourly runs a
+restart gap would have to outlast a whole hour to alert. It also cannot see a broadcast that is live but silent or frozen. YouTube
 reports that as live.
 
 ## Piece D, the ASCII webcam — stage 1, 2026-10-11 (not on the air)

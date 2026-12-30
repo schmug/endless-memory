@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  judge, checkOnce, check, reconcile, ON_AIR, OFF_AIR, UNKNOWN, ALERT_TITLE,
+  judge, checkOnce, confirm, reconcile, ON_AIR, OFF_AIR, UNKNOWN, PENDING, ALERT_TITLE,
+  RECHECK_MS, STALE_MS,
 } from './onair.mjs';
 
 // Shapes follow the YouTube Data API v3 playlistItems.list and videos.list responses.
@@ -81,26 +82,56 @@ test('a quota error on the second call is UNKNOWN', async () => {
   assert.equal((await checkOnce({ apiKey: 'k', channelId: 'UCc', fetchImpl })).state, UNKNOWN);
 });
 
+// The second answer comes from the next run, through the state the last run left.
+const T0 = new Date('2026-12-30T12:00:00Z');
+const later = (ms) => new Date(T0.getTime() + ms);
+const OFF = { state: OFF_AIR, reason: 'none live' };
+const ON = { state: ON_AIR, videoIds: ['abc123'] };
+
 // A restart briefly ends the broadcast. One not-live answer must not be an outage.
-test('OFF_AIR then ON_AIR on the recheck is ON_AIR', async () => {
-  const { fetchImpl, calls } = respond([200, UPLOADS], [200, EMPTY], [200, UPLOADS], [200, LIVE]);
-  const slept = [];
-  const v = await check({ apiKey: 'k', channelId: 'c', fetchImpl, sleep: async (ms) => { slept.push(ms); }, recheckMs: 7 });
-  assert.equal(v.state, ON_AIR);
-  assert.equal(calls.length, 4);
-  assert.deepEqual(slept, [7]);
+test('a first not-live answer is PENDING and remembers when', () => {
+  const r = confirm(OFF, null, T0);
+  assert.equal(r.verdict.state, PENDING);
+  assert.deepEqual(r.state, { offSince: T0.toISOString(), checkedAt: T0.toISOString() });
 });
 
-test('OFF_AIR twice is OFF_AIR', async () => {
-  const { fetchImpl } = respond([200, UPLOADS], [200, EMPTY], [200, UPLOADS], [200, EMPTY]);
-  const v = await check({ apiKey: 'k', channelId: 'c', fetchImpl, sleep: async () => {} });
-  assert.equal(v.state, OFF_AIR);
+test('not-live on the next run is OFF_AIR, dated from the first answer', () => {
+  const first = confirm(OFF, null, T0);
+  const r = confirm(OFF, first.state, later(60 * 60_000));
+  assert.equal(r.verdict.state, OFF_AIR);
+  assert.equal(r.verdict.offSince, T0.toISOString());
 });
 
-test('ON_AIR on the first answer does not spend a recheck', async () => {
-  const { fetchImpl, calls } = respond([200, UPLOADS], [200, LIVE]);
-  await check({ apiKey: 'k', channelId: 'c', fetchImpl, sleep: async () => { throw new Error('slept'); } });
-  assert.equal(calls.length, 2);
+test('OFF_AIR then ON_AIR on the next run is ON_AIR and clears the state', () => {
+  const first = confirm(OFF, null, T0);
+  const r = confirm(ON, first.state, later(60 * 60_000));
+  assert.equal(r.verdict.state, ON_AIR);
+  assert.equal(r.state.offSince, null);
+  assert.equal(confirm(OFF, r.state, later(2 * 60 * 60_000)).verdict.state, PENDING);
+});
+
+// A hand-run right after a scheduled one is not a second witness to an outage.
+test('two not-live answers closer than RECHECK_MS stay PENDING', () => {
+  const first = confirm(OFF, null, T0);
+  assert.equal(confirm(OFF, first.state, later(RECHECK_MS - 1)).verdict.state, PENDING);
+  assert.equal(confirm(OFF, first.state, later(RECHECK_MS)).verdict.state, OFF_AIR);
+});
+
+test('a stale state file counts as no state', () => {
+  const first = confirm(OFF, null, T0);
+  assert.equal(confirm(OFF, first.state, later(STALE_MS + 1)).verdict.state, PENDING);
+});
+
+test('UNKNOWN between two not-live answers neither confirms nor resets', () => {
+  const first = confirm(OFF, null, T0);
+  const mid = confirm({ state: UNKNOWN, reason: 'quota' }, first.state, later(60 * 60_000));
+  assert.equal(mid.verdict.state, UNKNOWN);
+  assert.deepEqual(mid.state, first.state);
+  assert.equal(confirm(OFF, mid.state, later(2 * 60 * 60_000)).verdict.state, OFF_AIR);
+});
+
+test('an unreadable state file counts as no state', () => {
+  assert.equal(confirm(OFF, { offSince: 'x', checkedAt: 'nonsense' }, T0).verdict.state, PENDING);
 });
 
 // A stand-in for the GitHub REST API holding a list of issues.
@@ -119,9 +150,10 @@ function fakeGitHub(issues = []) {
 
 test('off air with no alert open opens one', async () => {
   const f = fakeGitHub();
-  const r = await reconcile({ state: OFF_AIR }, { gh: f.gh });
+  const r = await reconcile({ state: OFF_AIR, offSince: '2026-12-30T12:00:00.000Z' }, { gh: f.gh });
   assert.equal(r.action, 'opened');
   assert.equal(f.writes.length, 1);
+  assert.match(f.writes[0].body.body, /since 2026-12-30T12:00:00\.000Z/);
   assert.equal(f.writes[0].body.title, ALERT_TITLE);
   // `systemctl status` prints the stream key (ops/README.md), so the alert warns off it.
   assert.match(f.writes[0].body.body, /never `systemctl status`/);
@@ -143,10 +175,11 @@ test('back on air comments on and closes the open alert', async () => {
   assert.equal(f.issues[0].state, 'closed');
 });
 
-test('on air with nothing open, or an unknown verdict, writes nothing', async () => {
+test('on air with nothing open, or an unknown or pending verdict, writes nothing', async () => {
   const f = fakeGitHub([{ number: 3, title: 'something else', state: 'open' }]);
   await reconcile({ state: ON_AIR, videoIds: ['a'] }, { gh: f.gh });
   await reconcile({ state: UNKNOWN, reason: 'quota' }, { gh: f.gh });
+  await reconcile({ state: PENDING, reason: 'first' }, { gh: f.gh });
   assert.equal(f.writes.length, 0);
 });
 

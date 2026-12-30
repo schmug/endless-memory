@@ -18,3 +18,4 @@ ops/secrets/
 # archive still beside it (ops/frames/archive-west.jpeg) is committed on purpose.
 ops/frames/*.png
 ops/frames/*.tmp-*
+.onair/
