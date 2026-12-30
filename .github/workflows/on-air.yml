@@ -4,19 +4,23 @@ name: On air
 # pull request, so it adds no check to PRs: the required `test` check on main is
 # untouched.
 #
-# Every 10 minutes. A check is two YouTube Data API calls of one quota unit each, four
-# when the first answer is not-live and gets rechecked, so even 144 runs a day stay far
-# inside the free 10,000 units. GitHub's schedule is best-effort, so expect runs to land
-# late now and then.
+# Hourly, at :17 (off the top of the hour, when GitHub's scheduler is busiest). A check
+# is two YouTube Data API calls of one quota unit each. It never sleeps on the runner: a
+# first not-live answer is only remembered, in .onair/state.json carried between runs
+# through the Actions cache, and the next run confirms or clears it. So every run bills
+# one minute, live or not: ~720 minutes a month. The old every-10-minutes schedule with a
+# 5-minute in-job recheck billed ~19,000 minutes in a month the station was off the air
+# (2026-12). An outage now alerts one to two hours after it starts. GitHub's schedule is
+# best-effort, so expect runs to land late now and then.
 #
 # Needs, under Settings > Secrets and variables > Actions:
 #   secret   YOUTUBE_API_KEY     a Google Cloud API key with YouTube Data API v3 enabled
 #   variable YOUTUBE_CHANNEL_ID  the channel's UC... id
-# Until the variable exists the job is skipped rather than failing every half hour.
+# Until the variable exists the job is skipped rather than failing every hour.
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -30,15 +34,29 @@ jobs:
   on-air:
     if: vars.YOUTUBE_CHANNEL_ID != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
           node-version: '22'
+      # The newest state any earlier run saved. Each run saves under its own key, since a
+      # cache entry cannot be overwritten; restore-keys picks the most recent.
+      - uses: actions/cache/restore@v4
+        with:
+          path: .onair
+          key: onair-state-${{ github.run_id }}
+          restore-keys: onair-state-
       - run: node ops/onair.mjs
         env:
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           YOUTUBE_CHANNEL_ID: ${{ vars.YOUTUBE_CHANNEL_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          ONAIR_STATE: .onair/state.json
+      # Saved even when the check fails, so a not-live answer is not forgotten.
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles('.onair/state.json') != ''
+        with:
+          path: .onair
+          key: onair-state-${{ github.run_id }}
